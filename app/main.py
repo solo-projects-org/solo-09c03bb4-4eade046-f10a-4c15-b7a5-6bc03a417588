@@ -1,10 +1,13 @@
 """FastAPI 路由：单点供数接口。"""
 from __future__ import annotations
 
+import logging
 import os
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
 
-from fastapi import FastAPI, HTTPException, Path, Query
+from fastapi import FastAPI, HTTPException, Path, Query, Request
+from fastapi.responses import JSONResponse
 
 from . import db, interp
 from .schemas import (
@@ -17,6 +20,22 @@ from .schemas import (
 )
 
 MAX_RANGE_DAYS = int(os.environ.get("RAIN_MAX_RANGE_DAYS", "3662"))  # 约 10 年
+logger = logging.getLogger("rain.main")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """启动时初始化档案库；失败不阻止进程起监听，/healthz 会报 503。
+
+    多工作进程会同时执行这里；初始化是幂等且可重试的，某个进程中途退出
+    不影响其余进程在原卷上完成初始化。
+    """
+    try:
+        db.initialize()
+    except db.NotReadyError as exc:
+        logger.error("档案库初始化失败，服务暂不可用: %s", exc)
+    yield
+
 
 app = FastAPI(
     title="模式降水供数服务",
@@ -25,12 +44,28 @@ app = FastAPI(
         "接收固定 30 天模式月的整毫米日雨量（按年月与修订号存档，可分批补齐），"
         "按公历日界在月内的位置对累计雨量做线性插值，输出公历整毫米日量。"
     ),
+    lifespan=lifespan,
 )
 
 
+@app.exception_handler(db.NotReadyError)
+async def not_ready_handler(request: Request, exc: db.NotReadyError) -> JSONResponse:
+    """档案库未就绪时明确回 503，而不是 500。"""
+    logger.error("请求因档案库未就绪被拒: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": {"error": "database_not_ready", "message": str(exc)}},
+    )
+
+
 @app.get("/healthz")
-def healthz() -> dict:
-    return {"status": "ok"}
+def healthz() -> JSONResponse:
+    if not db.is_ready():
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unavailable", "database": "not_ready"},
+        )
+    return JSONResponse(status_code=200, content={"status": "ok"})
 
 
 @app.post("/api/v1/months/{year}/{month}/batches", response_model=BatchResult)

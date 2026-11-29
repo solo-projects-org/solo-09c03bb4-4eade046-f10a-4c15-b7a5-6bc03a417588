@@ -31,23 +31,42 @@
 
 ## 启动
 
-### Docker Compose（推荐）
+### Docker Compose（推荐，多工作进程）
 
 ```bash
 docker compose up --build -d
-curl http://127.0.0.1:8000/healthz   # {"status":"ok"}
+curl -i http://127.0.0.1:8000/healthz     # 库就绪后才 200 {"status":"ok"}
+scripts/first_batch.sh                    # 并发首批补报 + 取数冒烟
+scripts/demo.sh                           # 完整补报/退回/修订复取演示
 ```
 
-SQLite 库落在命名卷 `rain-data`（容器内 `/data/rain.db`，WAL 模式）。
-环境变量：`RAIN_DB_PATH`（库文件路径）、`RAIN_MAX_RANGE_DAYS`（单次查询范围上限，
-默认 3662 天）。
+`docker-compose.yml` 启动 **4 个 uvicorn worker 进程**，共用命名卷 `rain-data`
+（容器内 `/data/rain.db`，WAL 模式）。多进程同时启动、同时接流量时：
+
+- 任何一个进程率先完成建库建表，其余进程在退避重试后复用同一档案库；
+- 初始化进程中途退出时，其余进程可在原卷上接着初始化（建表在单个事务内，
+  半成品自动回滚/忽略，DDL 幂等）；
+- 已有库正在提交批次时，新进程启动只做**只读探测**，不会被写锁卡住；启动后
+  即可在对方批次提交前读取已提交快照，并凭修订号复取完整旧版；
+- `/healthz` 会实际探测档案库：表结构齐全且处于 WAL 才返回 200，否则 503。
+  初始化失败不会拖垮进程，库恢复后健康检查会自动转为通过。
+
+环境变量：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RAIN_DB_PATH` | `data/rain.db` | 库文件路径 |
+| `RAIN_MAX_RANGE_DAYS` | `3662` | 单次查询范围上限（天） |
+| `RAIN_INIT_TIMEOUT` | `30` | 启动/首次连接初始化最长等待（秒） |
+| `RAIN_DB_TIMEOUT` | `30` | 普通读写等锁上限（秒） |
+| `RAIN_HEALTH_TIMEOUT` | `2` | `/healthz` 探测等锁上限（秒） |
 
 ### 本地开发
 
 ```bash
 pip install -r requirements-dev.txt
 RAIN_DB_PATH=./data/rain.db uvicorn app.main:app --port 8000
-python -m pytest tests/ -q     # 26 个用例
+python -m pytest tests/ -q     # 31 个用例
 ```
 
 交互式接口文档：`http://127.0.0.1:8000/docs`。
@@ -61,7 +80,8 @@ python -m pytest tests/ -q     # 26 个用例
 | GET  | `/api/v1/months/{year}/{month}` | 查看该月各修订存档情况 |
 | GET  | `/healthz` | 健康检查 |
 
-`scripts/demo.sh [base_url]` 会按下面顺序完整跑一遍（可直接用于自测）。
+`scripts/demo.sh [base_url]` 会按下面顺序完整跑一遍（可直接用于自测）；
+`scripts/first_batch.sh [base_url]` 专测空库上的并发首批补报与取数。
 
 ## API 示例：补齐前后取数
 
@@ -139,7 +159,7 @@ curl 'http://127.0.0.1:8000/api/v1/daily?start=2026-03-10&end=2026-03-20'
 curl 'http://127.0.0.1:8000/api/v1/months/2026/3'
 ```
 
-## 已验证的情形（`tests/`，26 个用例全部通过）
+## 已验证的情形（`tests/`，31 个用例全部通过）
 
 - 插值性质：28/29/30/31 天公历月、随机与单点暴雨型雨量下，逐日界误差 ≤0.5mm、
   月末总量等于原档、日量非负；30 天公历月输出与原档逐日相同；
@@ -150,13 +170,23 @@ curl 'http://127.0.0.1:8000/api/v1/months/2026/3'
   指定未补齐/不存在修订的标明；
 - 范围一致性：短范围 == 整月切片，跨月范围 == 各月整月切片拼接；
 - 入参校验：日号越界、负值/非整数雨量、非法修订号/月份、起止倒置、超范围上限；
+- **启动与多进程共用**（`tests/test_startup.py`）：
+  - 空卷上 8 个进程同时初始化并各自提交首批补报，全部入档、取数正常；
+  - 初始化进程建表事务中途退出后，另一进程在原卷上重跑初始化成功，
+    未提交的半成品不可见；
+  - 已有库被写事务占锁时，新进程仍能初始化就绪、读到已提交修订，
+    完整旧版按号复取；批次提交后新数据可见；
+  - 档案库不可用时 `/healthz` 返回 503、接口返回 503；恢复后就绪返回 200；
+  - 空库首个合法补报经 HTTP 入档并正常供数；
 - 另对运行中服务做了独立核验：2026-03 实报数据 31 个日界最大偏差 0.4194mm，
   月末总量与原档一致。
 
 ## 剩余工作
 
-- 本环境无 Docker，`Dockerfile` / `docker-compose.yml` 未实际构建运行，建议在 CI
-  构建并跑一遍 `scripts/demo.sh` 冒烟；
+- 本环境无 Docker，`docker compose up --build` 未能实际执行；已在本机以
+  `uvicorn --workers 4` 模拟同一多进程场景跑通 `scripts/first_batch.sh` 与
+  `scripts/demo.sh`，建议 CI 再构建镜像复跑一遍；
 - 鉴权与限流未做（当前面向内网单点供数）；批量提交目前限定单批单月单修订，
   如需跨月批量可再加聚合接口；
-- 高并发写仅经单实例验证（SQLite WAL + 单事务），多实例部署需评估写竞争或换库。
+- SQLite 写并发仍受单写者限制：多进程下批次写入会串行等待 `busy_timeout`，
+  大批量高并发写场景需评估换库。
